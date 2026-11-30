@@ -293,6 +293,196 @@ def api_text(name: str, since: str = "", lines: int = 1500):
     return {"hash": digest, "text": text}
 
 
+# ---------------------------------------------------------------- chat view
+# Claude Code's transcript JSONL, turned into chat bubbles. The hook tells us which file
+# belongs to which tmux session; failing that, the newest transcript for the pane's folder.
+
+TRANSCRIPTS_FILE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "mobile-cc" / "transcripts.json"
+PROJECTS = HOME / ".claude" / "projects"
+CHAT_KEEP = 300
+
+
+def _load_transcripts() -> dict[str, str]:
+    try:
+        return json.loads(TRANSCRIPTS_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+_transcripts: dict[str, str] = _load_transcripts()
+
+
+def remember_transcript(name: str, path: str) -> None:
+    p = Path(path).expanduser()
+    if p.suffix != ".jsonl" or not str(p.resolve()).startswith(str(PROJECTS.resolve()) + "/"):
+        return
+    if _transcripts.get(name) == str(p):
+        return
+    _transcripts[name] = str(p)
+    try:
+        TRANSCRIPTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        TRANSCRIPTS_FILE.write_text(json.dumps(_transcripts))
+    except OSError:
+        pass
+
+
+def transcript_for(name: str) -> Path | None:
+    known = _transcripts.get(name)
+    if known and Path(known).is_file():
+        return Path(known)
+    pane = next((s for s in list_sessions() if s["name"] == name), None)
+    if not pane:
+        return None
+    folder = PROJECTS / re.sub(r"[^A-Za-z0-9]", "-", pane["path"])
+    try:
+        newest = max(folder.glob("*.jsonl"), key=lambda f: f.stat().st_mtime)
+    except (ValueError, OSError):
+        return None
+    return newest
+
+
+TAG_RE = re.compile(r"</?[a-z][a-z0-9_-]*(?:\s[^>]*)?>")
+
+
+def tool_summary(name: str, inp: dict) -> str:
+    for key in ("description", "command", "file_path", "pattern", "url", "query", "prompt", "path", "skill"):
+        v = inp.get(key)
+        if isinstance(v, str) and v.strip():
+            return " ".join(v.split())[:160]
+    for v in inp.values():
+        if isinstance(v, str) and v.strip():
+            return " ".join(v.split())[:160]
+    return ""
+
+
+def user_items(text: str) -> list[dict]:
+    t = text.strip()
+    if not t or t.startswith(("<local-command-stdout>", "<local-command-caveat>", "<system-reminder>", "Caveat:")):
+        return []
+    if t.startswith("<task-notification>"):
+        m = re.search(r"<summary>(.*?)</summary>", t, re.S)
+        return [{"kind": "note", "text": (m.group(1).strip() if m else "Background task finished")[:200]}]
+    if "<command-name>" in t:
+        cmd = re.search(r"<command-name>(.*?)</command-name>", t, re.S)
+        args = re.search(r"<command-args>(.*?)</command-args>", t, re.S)
+        line = ((cmd.group(1) if cmd else "") + " " + (args.group(1) if args else "")).strip()
+        return [{"kind": "note", "text": line[:200]}] if line else []
+    if t.startswith("<bash-input>"):
+        return [{"kind": "user", "text": "! " + TAG_RE.sub("", t).strip()}]
+    if t.startswith(("<bash-stdout>", "<bash-stderr>")):
+        out = TAG_RE.sub("", t).strip()
+        return [{"kind": "tool", "name": "Shell", "text": out[:160], "error": "<bash-stderr>" in t and bool(
+            re.search(r"<bash-stderr>\S", t))}] if out else []
+    if t.startswith("This session is being continued"):
+        return [{"kind": "note", "text": "Context compacted"}]
+    if "<pasted_content" in t:
+        t = re.sub(r"<pasted_content[^>]*>", "", t).replace("</pasted_content>", "").strip()
+    return [{"kind": "user", "text": t}]
+
+
+class ChatCache:
+    def __init__(self, path: Path):
+        self.path, self.offset, self.items, self.tools, self.version = path, 0, [], {}, 0
+
+    def update(self) -> None:
+        size = self.path.stat().st_size
+        if size < self.offset:  # rewritten: start over
+            self.__init__(self.path)
+        if size == self.offset:
+            return
+        with open(self.path, "rb") as fh:
+            fh.seek(self.offset)
+            chunk = fh.read()
+        end = chunk.rfind(b"\n") + 1  # leave a half-written last line for next time
+        self.offset += end
+        for raw in chunk[:end].splitlines():
+            try:
+                self.add(json.loads(raw))
+            except (ValueError, AttributeError, TypeError):
+                continue
+        del self.items[:-CHAT_KEEP]
+        self.version += 1
+
+    def add(self, rec: dict) -> None:
+        kind = rec.get("type")
+        if kind not in ("user", "assistant") or rec.get("isSidechain") or rec.get("isMeta"):
+            return
+        msg = rec.get("message") or {}
+        content = msg.get("content")
+        ts = rec.get("timestamp", "")
+        if kind == "user":
+            if isinstance(content, str):
+                for it in user_items(content):
+                    self.items.append({**it, "ts": ts})
+                return
+            texts, images = [], 0
+            for part in content or []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "tool_result":
+                    if part.get("is_error") and part.get("tool_use_id") in self.tools:
+                        self.tools[part["tool_use_id"]]["error"] = True
+                elif part.get("type") == "text":
+                    texts.append(part.get("text", ""))
+                elif part.get("type") == "image":
+                    images += 1
+            text = "\n".join(texts)
+            items = user_items(text) if text.strip() else []
+            if images:
+                if items and items[0]["kind"] == "user":
+                    items[0]["images"] = images
+                else:
+                    items.insert(0, {"kind": "user", "text": "", "images": images})
+            for it in items:
+                self.items.append({**it, "ts": ts})
+            return
+        mid = msg.get("id")
+        for part in content or []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text" and part.get("text", "").strip():
+                last = self.items[-1] if self.items else None
+                if last and last["kind"] == "assistant" and last.get("mid") == mid:
+                    last["text"] += "\n\n" + part["text"].strip()
+                else:
+                    self.items.append({"kind": "assistant", "text": part["text"].strip(), "mid": mid, "ts": ts})
+            elif part.get("type") == "tool_use":
+                it = {"kind": "tool", "name": part.get("name", "tool"),
+                      "text": tool_summary(part.get("name", ""), part.get("input") or {}), "error": False, "ts": ts}
+                self.tools[part.get("id")] = it
+                if len(self.tools) > 2000:
+                    for k in list(self.tools)[:1000]:
+                        del self.tools[k]
+                self.items.append(it)
+
+
+_chats: dict[str, ChatCache] = {}
+
+
+@app.get("/api/sessions/{name}/chat")
+def api_chat(name: str, since: str = ""):
+    if not NAME_RE.match(name) or not session_exists(name):
+        raise HTTPException(404, "No such session.")
+    path = transcript_for(name)
+    if not path:
+        return {"version": "none", "messages": [], "transcript": None}
+    cache = _chats.get(str(path))
+    if not cache:
+        cache = _chats[str(path)] = ChatCache(path)
+        if len(_chats) > 20:
+            _chats.pop(next(iter(_chats)))
+    try:
+        cache.update()
+    except OSError:
+        raise HTTPException(404, "Transcript not readable.")
+    version = f"{path.stem[:8]}.{cache.version}"
+    status = _status.get(name)
+    if since == version:
+        return {"version": version, "same": True, "status": status}
+    return {"version": version, "status": status, "messages": [{k: v for k, v in it.items() if k != "mid"} for it in cache.items],
+            "transcript": path.stem}
+
+
 @app.delete("/api/sessions/{name}")
 def api_kill(name: str):
     if not NAME_RE.match(name) or not session_exists(name):
@@ -417,8 +607,9 @@ _listeners: set[asyncio.Queue] = set()
 
 class Notify(BaseModel):
     session: str
-    kind: str = "stop"            # "stop" | "permission"
+    kind: str = "stop"            # "stop" | "permission" | "running"
     message: str = ""
+    transcript: str = ""          # Claude Code transcript_path, for the chat view
 
 
 @app.post("/api/notify")
@@ -428,6 +619,8 @@ async def api_notify(body: Notify, request: Request):
             or request.headers.get("tailscale-user-login"):
         raise HTTPException(403, "local only")
     name = body.session[:80]
+    if body.transcript:
+        remember_transcript(name, body.transcript)
     state = {"stop": "done", "permission": "waiting"}.get(body.kind, body.kind[:20])
     prev = _status.get(name) or {}
     _status[name] = {"state": state, "ts": int(time.time()),

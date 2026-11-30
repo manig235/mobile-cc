@@ -24,6 +24,7 @@ const I = {
   text: svg('<path d="M4.5 6h15M4.5 10h15M4.5 14h10M4.5 18h7"/>'),
   check: svg('<circle cx="12" cy="12" r="9" fill="currentColor" stroke="none"/><path d="M8 12.3l2.7 2.7L16 9.7" stroke="#1b1c1e" stroke-width="2"/>'),
   upload: svg('<path d="M12 15.5V4.5M7 9l5-5 5 5"/><path d="M4.5 15v2.5a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V15"/>'),
+  chat: svg('<path d="M20 12a7.5 7.5 0 0 1-11 6.6L4.5 20l1.4-4.2A7.5 7.5 0 1 1 20 12z"/>'),
   down: svg('<path d="M12 5v14M6 13l6 6 6-6"/>'),
   folder: svg('<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>'),
   file: svg('<path d="M13.5 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9z"/><path d="M13.5 3.5V9H19"/>'),
@@ -54,7 +55,8 @@ const state = {
   fromHome: false,
   fontSize: Math.min(20, Math.max(9, +localStorage.getItem("fontSize") || (coarse ? 12 : 14))),
   pendingShare: null,
-  reader: localStorage.getItem("view") === "reader",
+  view: ["term", "reader", "chat"].includes(localStorage.getItem("view")) ? localStorage.getItem("view") : "term",
+  reader: false,
 };
 
 async function api(path, opts = {}) {
@@ -147,6 +149,7 @@ function menu({ title, desc = "", items = [], actions = [], bodyHTML = "" }) {
   $("#menu-desc").textContent = desc;
   $("#menu-desc").hidden = !desc;
   const body = $("#menu-body");
+  body.onclick = null;
   body.innerHTML = bodyHTML;
   items.forEach((it) => {
     const b = document.createElement("button");
@@ -177,6 +180,7 @@ async function loadSessions() {
     state.sessions = sessions;
     renderSessions();
     updateTermSubtitle();
+    updateSteer();
   } catch (err) {
     $("#sessions").innerHTML = `<div class="empty"><div class="t-headline2">Can't reach the server</div><div class="t-body2"></div></div>`;
     $("#sessions .t-body2").textContent = err.message;
@@ -437,7 +441,12 @@ function fitSoon() {
 }
 
 function send(msg) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg)); }
-function sendInput(d) { exitScroll(); send({ t: "i", d }); if (state.reader) setTimeout(() => loadReader(), 250); }
+function sendInput(d) {
+  exitScroll();
+  send({ t: "i", d });
+  if (state.view === "reader") setTimeout(() => loadReader(), 250);
+  if (state.view === "chat") setTimeout(() => loadChat(), 600);
+}
 
 function setStatus(text, dotColor) {
   const el = $("#term-status");
@@ -506,7 +515,7 @@ function initScrollGesture() {
   const wrap = $("#term-wrap");
   let y = null, acc = 0, pending = 0, timer = null;
   const flush = () => { timer = null; if (pending) send({ t: "s", n: pending }); pending = 0; };
-  wrap.addEventListener("touchstart", (e) => { y = null; if (!state.reader && e.touches.length === 1) { y = e.touches[0].clientY; acc = 0; } }, { passive: true });
+  wrap.addEventListener("touchstart", (e) => { y = null; if (state.view === "term" && e.touches.length === 1) { y = e.touches[0].clientY; acc = 0; } }, { passive: true });
   wrap.addEventListener("touchmove", (e) => {
     if (y === null || e.touches.length !== 1) return;
     const ny = e.touches[0].clientY;
@@ -534,6 +543,7 @@ function exitScroll() {
 
 /* key bar */
 const KEYS = [
+  ["⌘", null, "accent-soft"],
   ["Esc", "\x1b"], ["⇧Tab", "\x1b[Z"], ["↑", "\x1b[A"], ["↓", "\x1b[B"], ["⏎", "\r", "accent"],
   ["←", "\x1b[D"], ["→", "\x1b[C"], ["Tab", "\t"], ["^C", "\x03"],
   ["1", "1"], ["2", "2"], ["3", "3"], ["/", "/"], ["^O", "\x0f"], ["^R", "\x12"],
@@ -548,7 +558,8 @@ $("#keybar").addEventListener("click", (e) => {
   const k = e.target.closest("[data-key]");
   if (!k) return;
   buzz();
-  sendInput(KEYS[+k.dataset.key][1]);
+  const seq = KEYS[+k.dataset.key][1];
+  if (seq === null) openShortcuts(); else sendInput(seq);
 });
 
 /* composer */
@@ -657,6 +668,7 @@ function setFont(size) {
   localStorage.setItem("fontSize", state.fontSize);
   if (term) { term.options.fontSize = state.fontSize; fitSoon(); }
   $("#reader").style.fontSize = `${state.fontSize}px`;
+  $("#chat").style.fontSize = `${Math.max(13, state.fontSize + 3)}px`;
 }
 $("#btn-font-down").addEventListener("click", () => setFont(state.fontSize - 1));
 $("#btn-font-up").addEventListener("click", () => setFont(state.fontSize + 1));
@@ -801,20 +813,280 @@ async function loadReader(force) {
   finally { readerBusy = false; }
 }
 
-function setView(readerOn) {
-  state.reader = readerOn;
-  localStorage.setItem("view", readerOn ? "reader" : "term");
-  reader.hidden = !readerOn;
+const VIEWS = {
+  term: { label: "Terminal", desc: "Live terminal (swipe scrolls tmux history)", icon: () => I.terminal },
+  reader: { label: "Reader", desc: "Screen + scrollback as text, native scroll", icon: () => I.text },
+  chat: { label: "Chat", desc: "Claude's conversation as bubbles", icon: () => I.chat },
+};
+
+function setView(view) {
+  state.view = view;
+  state.reader = view === "reader";
+  localStorage.setItem("view", view);
+  reader.hidden = view !== "reader";
+  chat.hidden = view !== "chat";
   reader.style.fontSize = `${state.fontSize}px`;
-  setIcon("#btn-view", readerOn ? I.terminal : I.text);
-  $("#btn-view").setAttribute("aria-label", readerOn ? "Switch to terminal view" : "Switch to reader view");
-  if (readerOn) { exitScroll(); readerHash = ""; loadReader(true); }
-  else { $("#reader-bottom").hidden = true; fitSoon(); }
+  chat.style.fontSize = `${Math.max(13, state.fontSize + 3)}px`;
+  setIcon("#btn-view", VIEWS[view].icon());
+  $("#btn-view").setAttribute("aria-label", `View: ${VIEWS[view].label}`);
+  $("#reader-bottom").hidden = true;
+  if (view !== "term") exitScroll();
+  if (view === "reader") { readerHash = ""; loadReader(true); }
+  else if (view === "chat") { chatVersion = ""; loadChat(true); }
+  else fitSoon();
 }
-$("#btn-view").addEventListener("click", () => { buzz(); setView(!state.reader); });
-reader.addEventListener("scroll", () => { $("#reader-bottom").hidden = readerAtBottom(); }, { passive: true });
-$("#reader-bottom").addEventListener("click", () => { reader.scrollTo({ top: reader.scrollHeight, behavior: "smooth" }); });
-setInterval(() => { if (document.visibilityState === "visible" && state.current && state.reader) loadReader(); }, 1000);
+
+$("#btn-view").addEventListener("click", () => {
+  buzz();
+  menu({
+    title: "View",
+    items: Object.entries(VIEWS).map(([id, v]) => ({
+      icon: v.icon(), label: v.label + (id === state.view ? " ✓" : ""), desc: v.desc, onClick: () => setView(id),
+    })),
+  });
+});
+
+const scroller = () => (state.view === "chat" ? chat : reader);
+const atBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+for (const el of [reader, document.getElementById("chat")]) {
+  el.addEventListener("scroll", () => { $("#reader-bottom").hidden = atBottom(el); }, { passive: true });
+}
+$("#reader-bottom").addEventListener("click", () => { const el = scroller(); el.scrollTo({ top: el.scrollHeight, behavior: "smooth" }); });
+setInterval(() => {
+  if (document.visibilityState !== "visible" || !state.current) return;
+  if (state.view === "reader") loadReader();
+  else if (state.view === "chat") loadChat();
+}, 1000);
+
+/* ------------------------------------------------------------ chat view */
+const chat = $("#chat");
+let chatVersion = "", chatBusy = false, chatTick = 0;
+const openGroups = new Set();
+
+function inline(t) {
+  // t is already HTML-escaped
+  const codes = [];
+  t = t.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  t = t.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  t = t.replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?!\w)/g, "$1<em>$2</em>");
+  return t.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[+i]}</code>`);
+}
+
+function md(src) {
+  const out = [];
+  // fences may be indented (code inside a list item): [text, indent, code, text, ...]
+  const parts = src.split(/^([ \t]*)```[^\n]*\n([\s\S]*?)^[ \t]*```[ \t]*$/m);
+  parts.forEach((part, idx) => {
+    if (idx % 3 === 1) return;
+    if (idx % 3 === 2) {
+      const pad = parts[idx - 1].length;
+      const code = part.replace(/\n$/, "").split("\n").map((l) => l.slice(Math.min(pad, l.length - l.trimStart().length))).join("\n");
+      out.push(`<pre><code>${esc(code)}</code></pre>`);
+      return;
+    }
+    const lines = part.split("\n");
+    let i = 0;
+    const para = [];
+    const flush = () => { if (para.length) { out.push(`<p>${para.map((l) => inline(esc(l))).join("<br>")}</p>`); para.length = 0; } };
+    while (i < lines.length) {
+      const l = lines[i];
+      let m;
+      if (!l.trim()) { flush(); i++; continue; }
+      if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flush(); const n = Math.min(4, m[1].length); out.push(`<h${n}>${inline(esc(m[2]))}</h${n}>`); i++; continue; }
+      if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { flush(); out.push("<hr>"); i++; continue; }
+      if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+        flush();
+        const row = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(esc(c.trim())));
+        const head = row(l);
+        i += 2;
+        const body = [];
+        while (i < lines.length && /^\s*\|/.test(lines[i])) body.push(row(lines[i++]));
+        out.push(`<table><thead><tr>${head.map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>${body.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+        continue;
+      }
+      if (/^\s*([-*+]|\d+[.)])\s+/.test(l)) {
+        flush();
+        const ordered = /^\s*\d/.test(l);
+        const start = ordered ? parseInt(l.trim(), 10) : 1;
+        const items = [];
+        while (i < lines.length && /^\s*([-*+]|\d+[.)])\s+/.test(lines[i])) {
+          let item = lines[i++].replace(/^\s*([-*+]|\d+[.)])\s+/, "");
+          while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*([-*+]|\d+[.)])\s+/.test(lines[i])) item += "\n" + lines[i++].trim();
+          items.push(item.split("\n").map((x) => inline(esc(x))).join("<br>"));
+        }
+        out.push(`<${ordered ? `ol${start > 1 ? ` start="${start}"` : ""}` : "ul"}>${items.map((x) => `<li>${x}</li>`).join("")}</${ordered ? "ol" : "ul"}>`);
+        continue;
+      }
+      if (/^\s*>/.test(l)) {
+        flush();
+        const q = [];
+        while (i < lines.length && /^\s*>/.test(lines[i])) q.push(lines[i++].replace(/^\s*>\s?/, ""));
+        out.push(`<blockquote>${q.map((x) => inline(esc(x))).join("<br>")}</blockquote>`);
+        continue;
+      }
+      para.push(l);
+      i++;
+    }
+    flush();
+  });
+  return out.join("");
+}
+
+function toolRow(t) {
+  return `<div class="tool${t.error ? " err" : ""}"><b>${esc(t.name)}</b> ${esc(t.text)}</div>`;
+}
+
+function renderChat(messages) {
+  const html = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.kind === "tool") {
+      const group = [m];
+      while (i + 1 < messages.length && messages[i + 1].kind === "tool") group.push(messages[++i]);
+      const key = `${m.ts}|${m.name}`;
+      if (group.length <= 2) { html.push(`<div class="tools">${group.map(toolRow).join("")}</div>`); continue; }
+      const errs = group.filter((t) => t.error).length;
+      const last = group[group.length - 1];
+      html.push(`<details class="tools" data-key="${esc(key)}"${openGroups.has(key) ? " open" : ""}><summary>${group.length} tool calls${errs ? ` · ${errs} failed` : ""} · <b>${esc(last.name)}</b> ${esc(last.text)}</summary>${group.map(toolRow).join("")}</details>`);
+    } else if (m.kind === "user") {
+      const img = m.images ? `<span class="img">📷 ${m.images > 1 ? `${m.images} images` : "image"}</span>${m.text ? "\n" : ""}` : "";
+      html.push(`<div class="bubble me">${img}${esc(m.text)}</div>`);
+    } else if (m.kind === "assistant") {
+      html.push(`<div class="bubble ai md">${md(m.text)}</div>`);
+    } else if (m.kind === "note") {
+      html.push(`<div class="note">${esc(m.text)}</div>`);
+    }
+  }
+  $("#chat-list").innerHTML = html.join("") ||
+    `<div class="empty"><div class="t-headline2">No messages yet</div><div class="t-body2">Send Claude a message below.</div></div>`;
+}
+
+function renderChatFoot(status) {
+  const st = status && status.state;
+  let html = "";
+  if (st === "running") html = `<div class="typing"><i></i><i></i><i></i><span>Working…</span></div>`;
+  else if (st === "waiting") {
+    html = `<div class="approval"><div class="t-label1">Needs approval</div><p>${esc(status.message || "Claude is waiting for your permission.")}</p>
+      <div class="row">${[["1", "1"], ["2", "2"], ["3", "3"], ["Esc · No", "\x1b"]].map(([l, k]) => `<button class="key" data-send="${esc(k)}">${esc(l)}</button>`).join("")}
+      <button class="key" data-view="reader">See options</button></div></div>`;
+  }
+  const foot = $("#chat-foot");
+  if (foot.innerHTML !== html) foot.innerHTML = html;
+}
+
+$("#chat-foot").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  buzz();
+  if (b.dataset.view) setView(b.dataset.view);
+  else if (b.dataset.send) sendInput(b.dataset.send);
+});
+chat.addEventListener("toggle", (e) => {
+  const d = e.target;
+  if (d.dataset && d.dataset.key) d.open ? openGroups.add(d.dataset.key) : openGroups.delete(d.dataset.key);
+}, true);
+
+async function loadChat(force) {
+  const name = state.current;
+  if (!name || state.view !== "chat" || chatBusy) return;
+  const sel = getSelection();
+  if (!force && sel && !sel.isCollapsed && chat.contains(sel.anchorNode)) return;
+  // unchanged transcripts are cheap, but there's no need to ask every second while idle
+  if (!force && ++chatTick % 2 && !(state.sessions.find((s) => s.name === name)?.status?.state === "running")) return;
+  chatBusy = true;
+  try {
+    const data = await api(`/api/sessions/${encodeURIComponent(name)}/chat?since=${force ? "" : encodeURIComponent(chatVersion)}`);
+    if (name !== state.current || state.view !== "chat") return;
+    const stick = force || atBottom(chat);
+    renderChatFoot(data.status);
+    if (!data.same) {
+      chatVersion = data.version;
+      if (!data.transcript) {
+        $("#chat-list").innerHTML = `<div class="empty"><div class="t-headline2">No Claude conversation here</div><div class="t-body2">This session isn't running Claude, or it hasn't written a transcript yet. Try the Reader view.</div></div>`;
+      } else renderChat(data.messages);
+    }
+    if (stick) chat.scrollTop = chat.scrollHeight;
+    $("#reader-bottom").hidden = atBottom(chat);
+  } catch { /* the status pill covers connection problems */ }
+  finally { chatBusy = false; }
+}
+
+/* ------------------------------------------------------------ shortcuts */
+// Keys per the Claude Code docs (interactive mode / keybindings). Arrays = separate
+// keystrokes sent with a short pause, so a lone Esc isn't read as an Alt prefix.
+const SHORTCUTS = [
+  ["Prompt", [
+    ["Accept suggestion", "→", "Fill in Claude's greyed-out suggested prompt", ["\x1b[C"]],
+    ["Accept suggestion & send", "→ ⏎", "Take the suggestion and submit it", ["\x1b[C", "\r"]],
+    ["Send now (steer)", "^X ^S", "Deliver queued messages without waiting for the current step", ["\x18\x13"]],
+    ["Newline", "^J", "Line break without sending", ["\n"]],
+    ["Undo edit", "^_", "Undo the last input change", ["\x1f"]],
+    ["History search", "^R", "Search earlier prompts", ["\x12"]],
+  ]],
+  ["Control", [
+    ["Stop", "Esc", "Stop Claude; keeps work so far, then sends queued messages", ["\x1b"]],
+    ["Rewind / clear input", "Esc Esc", "Empty input: rewind menu. With text: clears it", ["\x1b", "\x1b"]],
+    ["Background task", "^B ^B", "Move a running command or agent to the background", ["\x02\x02"]],
+    ["Interrupt", "^C", "Cancel the current operation", ["\x03"]],
+  ]],
+  ["Mode", [
+    ["Permission mode", "⇧Tab", "Cycle default / accept edits / plan / auto. On a prompt: allow for session", ["\x1b[Z"]],
+    ["Switch model", "⌥P", "Open the model picker", ["\x1bp"]],
+    ["Toggle thinking", "⌥T", "Extended thinking on/off", ["\x1bt"]],
+    ["Toggle fast mode", "⌥O", "Fast mode on/off", ["\x1bo"]],
+  ]],
+  ["View", [
+    ["Transcript", "^O", "Detailed transcript with tool output", ["\x0f"]],
+    ["To-do list", "^T", "Show or hide Claude's task list", ["\x14"]],
+    ["Help", "?", "Shortcut help (on an empty prompt)", ["?"]],
+    ["Redraw", "^L", "Redraw the screen", ["\x0c"]],
+  ]],
+  ["Commands", [
+    ["/compact", "", "Summarize the conversation to free context", ["/compact", "\r"]],
+    ["/context", "", "Show what's using the context window", ["/context", "\r"]],
+    ["/usage", "", "Plan usage limits", ["/usage", "\r"]],
+  ]],
+];
+
+function sendKeys(steps) {
+  steps.forEach((k, i) => setTimeout(() => sendInput(k), i * 160));
+}
+
+function openShortcuts() {
+  let n = 0;
+  const flat = [];
+  const body = SHORTCUTS.map(([group, list]) => `<div class="sc-group">${esc(group)}</div>${list.map(([label, keys, desc, seq]) => {
+    flat.push(seq);
+    return `<button class="cell pressable" data-sc="${n++}"><div class="body"><div class="label"><span>${esc(label)}</span></div><div class="desc">${esc(desc)}</div></div>${keys ? `<kbd>${esc(keys)}</kbd>` : ""}</button>`;
+  }).join("")}`).join("");
+  menu({ title: "Shortcuts", bodyHTML: body });
+  $("#menu-body").onclick = (e) => {
+    const b = e.target.closest("[data-sc]");
+    if (!b) return;
+    buzz();
+    closeSheet(true);
+    sendKeys(flat[+b.dataset.sc]);
+  };
+}
+
+/* steering: while Claude works, Enter only queues. "Send now" queues and then delivers. */
+function currentStatus() {
+  const s = state.sessions.find((x) => x.name === state.current);
+  return s && s.command === "claude" && s.status ? s.status.state : null;
+}
+function updateSteer() {
+  const show = !!state.current && currentStatus() === "running" && compose.value.trim().length > 0;
+  if ($("#steer").hidden === show) { $("#steer").hidden = !show; activate("view-term"); fitSoon(); }
+}
+compose.addEventListener("input", updateSteer);
+$("#btn-steer").addEventListener("pointerdown", (e) => e.preventDefault());
+$("#btn-steer").addEventListener("click", () => {
+  sendCompose(true);
+  setTimeout(() => sendInput("\x18\x13"), 400);
+  toast("Sent now", "positive");
+  updateSteer();
+});
 
 /* ------------------------------------------------------------ shared files */
 const files = { path: null, root: "~/shared", sig: "" };
@@ -977,7 +1249,11 @@ async function showTerm(name) {
   }
   growCompose();
   reader.innerHTML = "";
-  setView(state.reader);
+  $("#chat-list").innerHTML = "";
+  $("#chat-foot").innerHTML = "";
+  openGroups.clear();
+  setView(state.view);
+  updateSteer();
   await fontsReady;
   initTerm();
   term.reset();
@@ -1008,7 +1284,7 @@ setInterval(() => {
   if (document.visibilityState !== "visible") return;
   tick++;
   if (files.path !== null) return;
-  if (!state.current || tick % 3 === 0) loadSessions();
+  loadSessions();
 }, 4000);
 // files view: re-list every 2s so new files appear almost at once
 setInterval(() => { if (document.visibilityState === "visible" && files.path !== null) loadFiles(true); }, 2000);

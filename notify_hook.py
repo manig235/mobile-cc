@@ -74,7 +74,8 @@ def main() -> None:
     if not session:
         return
     message = " ".join(str(message).split())[:300]
-    body = json.dumps({"session": session, "kind": kind, "message": message}).encode()
+    body = json.dumps({"session": session, "kind": kind, "message": message,
+                       "transcript": data.get("transcript_path", "")}).encode()
     req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/notify", data=body,
                                  headers={"Content-Type": "application/json"})
     try:
