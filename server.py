@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import json
 import mimetypes
 import os
@@ -274,6 +275,22 @@ def api_create(body: NewSession):
         command = f"{cswap}; exec {shlex.quote(shell)} -l"
     tmux("new-session", "-d", "-s", body.name, "-c", str(folder), "-x", "120", "-y", "40", command)
     return {"name": body.name}
+
+
+@app.get("/api/sessions/{name}/text")
+def api_text(name: str, since: str = "", lines: int = 1500):
+    """Pane text + scrollback with colors (-e), wrapped lines joined (-J), for the Reader view."""
+    if not NAME_RE.match(name) or not session_exists(name):
+        raise HTTPException(404, "No such session.")
+    lines = max(50, min(lines, 5000))
+    out = run(TMUX, "capture-pane", "-p", "-e", "-J", "-S", f"-{lines}", "-t", f"={name}:")
+    if out.returncode:
+        raise HTTPException(400, out.stderr.strip() or "capture failed")
+    text = out.stdout.rstrip()
+    digest = hashlib.blake2b(text.encode(), digest_size=8).hexdigest()
+    if since == digest:
+        return {"hash": digest, "same": True}
+    return {"hash": digest, "text": text}
 
 
 @app.delete("/api/sessions/{name}")

@@ -24,6 +24,7 @@ const I = {
   text: svg('<path d="M4.5 6h15M4.5 10h15M4.5 14h10M4.5 18h7"/>'),
   check: svg('<circle cx="12" cy="12" r="9" fill="currentColor" stroke="none"/><path d="M8 12.3l2.7 2.7L16 9.7" stroke="#1b1c1e" stroke-width="2"/>'),
   upload: svg('<path d="M12 15.5V4.5M7 9l5-5 5 5"/><path d="M4.5 15v2.5a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V15"/>'),
+  down: svg('<path d="M12 5v14M6 13l6 6 6-6"/>'),
   folder: svg('<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>'),
   file: svg('<path d="M13.5 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9z"/><path d="M13.5 3.5V9H19"/>'),
   image: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="M20.5 15.5l-4.5-4.5-8.5 8.5"/>'),
@@ -39,6 +40,7 @@ setIcon("#btn-files-refresh", I.refresh);
 setIcon("#btn-files-upload", I.upload);
 setIcon("#btn-back", I.back);
 setIcon("#btn-font-down", I.fontDown);
+setIcon("#reader-bottom", I.down);
 setIcon("#btn-font-up", I.fontUp);
 setIcon("#btn-term-more", I.more);
 setIcon("#btn-attach", I.clip);
@@ -52,6 +54,7 @@ const state = {
   fromHome: false,
   fontSize: Math.min(20, Math.max(9, +localStorage.getItem("fontSize") || (coarse ? 12 : 14))),
   pendingShare: null,
+  reader: localStorage.getItem("view") === "reader",
 };
 
 async function api(path, opts = {}) {
@@ -434,7 +437,7 @@ function fitSoon() {
 }
 
 function send(msg) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg)); }
-function sendInput(d) { exitScroll(); send({ t: "i", d }); }
+function sendInput(d) { exitScroll(); send({ t: "i", d }); if (state.reader) setTimeout(() => loadReader(), 250); }
 
 function setStatus(text, dotColor) {
   const el = $("#term-status");
@@ -503,7 +506,7 @@ function initScrollGesture() {
   const wrap = $("#term-wrap");
   let y = null, acc = 0, pending = 0, timer = null;
   const flush = () => { timer = null; if (pending) send({ t: "s", n: pending }); pending = 0; };
-  wrap.addEventListener("touchstart", (e) => { if (e.touches.length === 1) { y = e.touches[0].clientY; acc = 0; } }, { passive: true });
+  wrap.addEventListener("touchstart", (e) => { y = null; if (!state.reader && e.touches.length === 1) { y = e.touches[0].clientY; acc = 0; } }, { passive: true });
   wrap.addEventListener("touchmove", (e) => {
     if (y === null || e.touches.length !== 1) return;
     const ny = e.touches[0].clientY;
@@ -653,6 +656,7 @@ function setFont(size) {
   state.fontSize = Math.min(20, Math.max(9, size));
   localStorage.setItem("fontSize", state.fontSize);
   if (term) { term.options.fontSize = state.fontSize; fitSoon(); }
+  $("#reader").style.fontSize = `${state.fontSize}px`;
 }
 $("#btn-font-down").addEventListener("click", () => setFont(state.fontSize - 1));
 $("#btn-font-up").addEventListener("click", () => setFont(state.fontSize + 1));
@@ -701,6 +705,116 @@ function updateTermSubtitle() {
   const s = state.sessions.find((x) => x.name === state.current);
   $("#term-sub").textContent = s ? `${s.path} · ${s.command}` : "";
 }
+
+/* ------------------------------------------------------------ reader view */
+// tmux capture-pane text (with SGR colors) rendered as HTML. The terminal stays connected
+// underneath so the pane keeps the phone's width and input still goes through the websocket.
+const PAL = ["#292A2D", "#FF6363", "#1ED45A", "#FFA938", "#3385FF", "#B98CFF", "#2BC4E0", "#DBDCDF",
+  "#70737C", "#FF8C8C", "#49E57D", "#FFC06E", "#69A5FF", "#D3B5FF", "#72DCF0", "#F7F7F8"];
+const ESC_RE = /\x1b\[([0-9;:]*)m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b[()][0-9A-Za-z]|\x1b./g;
+const RULE_RE = /^\s*[─━═╌┄▔▁-]{8,}\s*$/;
+
+function c256(n) {
+  if (n < 16) return PAL[n];
+  if (n < 232) { n -= 16; const v = [0, 95, 135, 175, 215, 255]; return `rgb(${v[Math.floor(n / 36)]},${v[Math.floor(n / 6) % 6]},${v[n % 6]})`; }
+  const g = 8 + (n - 232) * 10;
+  return `rgb(${g},${g},${g})`;
+}
+
+function applySGR(st, params) {
+  const p = params === "" ? [0] : params.split(/[;:]/).map((x) => +x || 0);
+  for (let i = 0; i < p.length; i++) {
+    const x = p[i];
+    if (x === 0) Object.assign(st, { fg: null, bg: null, b: 0, d: 0, it: 0, u: 0, inv: 0 });
+    else if (x === 1) st.b = 1;
+    else if (x === 2) st.d = 1;
+    else if (x === 3) st.it = 1;
+    else if (x === 4) st.u = 1;
+    else if (x === 7) st.inv = 1;
+    else if (x === 22) st.b = st.d = 0;
+    else if (x === 23) st.it = 0;
+    else if (x === 24) st.u = 0;
+    else if (x === 27) st.inv = 0;
+    else if (x >= 30 && x <= 37) st.fg = PAL[x - 30];
+    else if (x >= 90 && x <= 97) st.fg = PAL[x - 82];
+    else if (x >= 40 && x <= 47) st.bg = PAL[x - 40];
+    else if (x >= 100 && x <= 107) st.bg = PAL[x - 92];
+    else if (x === 39) st.fg = null;
+    else if (x === 49) st.bg = null;
+    else if (x === 38 || x === 48) {
+      let c = null;
+      if (p[i + 1] === 5) { c = c256(p[i + 2] || 0); i += 2; }
+      else if (p[i + 1] === 2) { c = `rgb(${p[i + 2] || 0},${p[i + 3] || 0},${p[i + 4] || 0})`; i += 4; }
+      if (x === 38) st.fg = c; else st.bg = c;
+    }
+  }
+}
+
+function span(t, st) {
+  if (!t) return "";
+  let fg = st.fg, bg = st.bg;
+  if (st.inv) [fg, bg] = [bg || "#171719", fg || "#E1E2E4"];
+  const css = [];
+  if (fg) css.push(`color:${fg}`);
+  if (bg) css.push(`background:${bg}`);
+  if (st.b) css.push("font-weight:700");
+  if (st.d) css.push("opacity:.6");
+  if (st.it) css.push("font-style:italic");
+  if (st.u) css.push("text-decoration:underline");
+  return css.length ? `<span style="${css.join(";")}">${esc(t)}</span>` : esc(t);
+}
+
+function ansiToHtml(text) {
+  const st = { fg: null, bg: null, b: 0, d: 0, it: 0, u: 0, inv: 0 };
+  return text.split("\n").map((line) => {
+    let html = "", last = 0;
+    for (const m of line.matchAll(ESC_RE)) {
+      html += span(line.slice(last, m.index), st);
+      last = m.index + m[0].length;
+      if (m[1] !== undefined) applySGR(st, m[1]);
+    }
+    html += span(line.slice(last), st);
+    return RULE_RE.test(line.replace(ESC_RE, "")) ? '<div class="rule"></div>' : `<div class="ln">${html}</div>`;
+  }).join("");
+}
+
+let readerHash = "", readerBusy = false;
+const reader = $("#reader");
+const readerAtBottom = () => reader.scrollHeight - reader.scrollTop - reader.clientHeight < 48;
+
+async function loadReader(force) {
+  const name = state.current;
+  if (!name || !state.reader || readerBusy) return;
+  // don't wipe a selection the user is making
+  const sel = getSelection();
+  if (!force && sel && !sel.isCollapsed && reader.contains(sel.anchorNode)) return;
+  readerBusy = true;
+  try {
+    const data = await api(`/api/sessions/${encodeURIComponent(name)}/text?since=${force ? "" : readerHash}`);
+    if (name !== state.current || data.same) return;
+    readerHash = data.hash;
+    const stick = force || readerAtBottom();
+    reader.innerHTML = ansiToHtml(data.text);
+    if (stick) reader.scrollTop = reader.scrollHeight;
+    $("#reader-bottom").hidden = readerAtBottom();
+  } catch { /* the terminal's own status pill reports connection problems */ }
+  finally { readerBusy = false; }
+}
+
+function setView(readerOn) {
+  state.reader = readerOn;
+  localStorage.setItem("view", readerOn ? "reader" : "term");
+  reader.hidden = !readerOn;
+  reader.style.fontSize = `${state.fontSize}px`;
+  setIcon("#btn-view", readerOn ? I.terminal : I.text);
+  $("#btn-view").setAttribute("aria-label", readerOn ? "Switch to terminal view" : "Switch to reader view");
+  if (readerOn) { exitScroll(); readerHash = ""; loadReader(true); }
+  else { $("#reader-bottom").hidden = true; fitSoon(); }
+}
+$("#btn-view").addEventListener("click", () => { buzz(); setView(!state.reader); });
+reader.addEventListener("scroll", () => { $("#reader-bottom").hidden = readerAtBottom(); }, { passive: true });
+$("#reader-bottom").addEventListener("click", () => { reader.scrollTo({ top: reader.scrollHeight, behavior: "smooth" }); });
+setInterval(() => { if (document.visibilityState === "visible" && state.current && state.reader) loadReader(); }, 1000);
 
 /* ------------------------------------------------------------ shared files */
 const files = { path: null, root: "~/shared", sig: "" };
@@ -862,6 +976,8 @@ async function showTerm(name) {
     if (paths.length) toast(`${paths.length} shared file${paths.length > 1 ? "s" : ""} added to your message`, "positive");
   }
   growCompose();
+  reader.innerHTML = "";
+  setView(state.reader);
   await fontsReady;
   initTerm();
   term.reset();
