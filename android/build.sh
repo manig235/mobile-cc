@@ -25,4 +25,7 @@ python3 -c "import zipfile; zipfile.ZipFile('build/unsigned.apk','a',zipfile.ZIP
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:mobilecc --ks-key-alias mcc --out mobile-cc.apk build/aligned.apk
 rm -f mobile-cc.apk.idsig
 cp mobile-cc.apk ../static/mobile-cc.apk
+# drop it in the shared folder too (MOBILE_CC_SHARED, default ~/shared) so the phone can grab it from Files
+SHARED_DIR="${MOBILE_CC_SHARED:-$HOME/shared}"
+[ -d "$SHARED_DIR" ] && cp mobile-cc.apk "$SHARED_DIR/mobile-cc.apk" && echo "copied to $SHARED_DIR/mobile-cc.apk"
 echo "built $(pwd)/mobile-cc.apk"
