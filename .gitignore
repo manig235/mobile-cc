@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+# Android build outputs and signing key (never commit the keystore)
+android/build/
+*.apk
+*.idsig
+*.keystore
+*.jks

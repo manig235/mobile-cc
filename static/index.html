@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#f7f7f8" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0f0f10" media="(prefers-color-scheme: dark)">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>mobile-cc</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard-jp-dynamic-subset.min.css">
+  <link rel="stylesheet" href="vendor/xterm.css">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<!-- Sessions -->
+<section class="view" id="view-home">
+  <header class="topnav">
+    <div class="title"><h1 class="t-title3">Sessions</h1></div>
+    <button class="icon-btn" id="btn-files" aria-label="Shared files"></button>
+    <button class="icon-btn" id="btn-refresh" aria-label="Refresh"></button>
+  </header>
+  <main>
+    <div class="section-label t-label2" id="accounts-label" hidden>Claude accounts · cswap</div>
+    <div class="list" id="accounts" hidden></div>
+    <div class="section-label t-label2">tmux sessions</div>
+    <div id="sessions"></div>
+  </main>
+  <footer class="action-area">
+    <button class="btn lg solid primary block" id="btn-new"></button>
+  </footer>
+</section>
+
+<!-- Shared files -->
+<section class="view" id="view-files">
+  <header class="topnav normal">
+    <button class="icon-btn" id="btn-files-back" aria-label="Back"></button>
+    <div class="title">
+      <span class="main t-headline2" id="files-title">Files</span>
+      <span class="sub t-caption1" id="files-sub"></span>
+    </div>
+    <button class="icon-btn" id="btn-files-upload" aria-label="Upload to this folder"></button>
+    <button class="icon-btn" id="btn-files-refresh" aria-label="Refresh"></button>
+  </header>
+  <main>
+    <div id="files"></div>
+  </main>
+  <input type="file" id="files-input" multiple hidden>
+</section>
+
+<!-- Terminal -->
+<section class="view" id="view-term">
+  <header class="topnav normal">
+    <button class="icon-btn" id="btn-back" aria-label="Back to sessions"></button>
+    <div class="title">
+      <span class="main t-headline2" id="term-title"></span>
+      <span class="sub t-caption1" id="term-sub"></span>
+    </div>
+    <button class="icon-btn" id="btn-font-down" aria-label="Smaller text"></button>
+    <button class="icon-btn" id="btn-font-up" aria-label="Larger text"></button>
+    <button class="icon-btn" id="btn-term-more" aria-label="More"></button>
+  </header>
+  <div id="term-wrap">
+    <div id="term"></div>
+    <button id="term-status"><span class="dot"></span><span id="term-status-text"></span></button>
+  </div>
+  <div class="keybar" id="keybar"></div>
+  <div class="composer">
+    <button class="icon-btn" id="btn-attach" aria-label="Attach image or file"></button>
+    <div class="field-dark">
+      <textarea id="compose" rows="1" placeholder="Message Claude…" enterkeyhint="send" autocomplete="off" autocapitalize="sentences"></textarea>
+    </div>
+    <button class="icon-btn solid" id="btn-send" aria-label="Send (hold to insert without Enter)"></button>
+  </div>
+  <input type="file" id="file-input" accept="image/*,application/pdf,text/*,.md,.json,.csv,.log" multiple hidden>
+</section>
+
+<div class="scrim" id="scrim"></div>
+
+<!-- New session sheet -->
+<div class="sheet" id="sheet-new" role="dialog" aria-modal="true" aria-labelledby="new-title">
+  <div class="handle"></div>
+  <div class="sheet-head"><div class="t-heading2" id="new-title">New session</div></div>
+  <form class="sheet-body" id="form-new" autocomplete="off">
+    <div class="form-control">
+      <label for="new-dir">Folder</label>
+      <div class="text-field"><input id="new-dir" value="~" spellcheck="false" autocapitalize="off" inputmode="url"></div>
+      <div class="chips scroll" id="dir-chips"></div>
+    </div>
+    <div class="form-control">
+      <label for="new-name">Session name</label>
+      <div class="text-field" id="new-name-field"><input id="new-name" placeholder="e.g. etl" spellcheck="false" autocapitalize="off" maxlength="40"></div>
+      <div class="message" id="new-name-msg">Letters, numbers, - and _ only.</div>
+    </div>
+    <div class="form-control">
+      <label>Run</label>
+      <div class="chips" id="account-chips"></div>
+      <div class="message" id="account-msg"></div>
+    </div>
+  </form>
+  <div class="action-area neutral">
+    <button class="btn lg outlined assistive" data-close>Cancel</button>
+    <button class="btn lg solid primary" id="btn-create" disabled>Create</button>
+  </div>
+</div>
+
+<!-- Generic action / confirm sheet -->
+<div class="sheet" id="sheet-menu" role="dialog" aria-modal="true">
+  <div class="handle"></div>
+  <div class="sheet-head"><div class="t-heading2" id="menu-title"></div><p class="t-body2" id="menu-desc"></p></div>
+  <div class="sheet-body menu" id="menu-body"></div>
+  <div class="action-area neutral" id="menu-actions"></div>
+</div>
+
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script src="vendor/xterm.js"></script>
+<script src="vendor/addon-fit.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

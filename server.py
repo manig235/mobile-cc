@@ -1,0 +1,560 @@
+"""mobile-cc: start, attach to and feed images into tmux + Claude Code sessions from a phone.
+
+Listens on 127.0.0.1 only; `tailscale serve` puts it on HTTPS inside your tailnet.
+Every request is checked with `tailscale whois`: only devices logged in as the same
+Tailscale user as this machine get through. Plain local requests (no proxy headers)
+are allowed, since anything local can already run tmux.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import struct
+import subprocess
+import termios
+import time
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+from fastapi import FastAPI, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+HOME = Path.home()
+BASE = Path(__file__).resolve().parent
+STATIC = BASE / "static"
+INBOX = Path(os.environ.get("MOBILE_CC_INBOX", HOME / "inbox")).expanduser()
+SHARED = Path(os.environ.get("MOBILE_CC_SHARED", HOME / "shared")).expanduser().resolve()
+HOST = os.environ.get("MOBILE_CC_HOST", "127.0.0.1")
+PORT = int(os.environ.get("MOBILE_CC_PORT", "8420"))
+MAX_UPLOAD = 25 * 1024 * 1024
+NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+TMUX = shutil.which("tmux") or "/usr/bin/tmux"
+CSWAP = shutil.which("cswap") or str(HOME / ".local/bin/cswap")
+TAILSCALE = shutil.which("tailscale") or "/usr/bin/tailscale"
+LOOPBACK = {"127.0.0.1", "::1"}
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+# ---------------------------------------------------------------- auth
+
+_owner: str | None = None
+_whois: dict[str, tuple[str | None, float]] = {}
+
+
+def owner_login() -> str:
+    global _owner
+    if _owner is None:
+        out = subprocess.run([TAILSCALE, "status", "--json"], capture_output=True, text=True, timeout=5)
+        st = json.loads(out.stdout)
+        _owner = st["User"][str(st["Self"]["UserID"])]["LoginName"]
+    return _owner
+
+
+def whois_login(ip: str) -> str | None:
+    now = time.monotonic()
+    hit = _whois.get(ip)
+    if hit and now - hit[1] < 300:
+        return hit[0]
+    login = None
+    try:
+        out = subprocess.run([TAILSCALE, "whois", "--json", ip], capture_output=True, text=True, timeout=5)
+        if out.returncode == 0:
+            info = json.loads(out.stdout)
+            if not (info.get("Node") or {}).get("Tags"):  # tagged devices act for no user
+                login = (info.get("UserProfile") or {}).get("LoginName")
+    except (subprocess.SubprocessError, ValueError):
+        pass
+    _whois[ip] = (login, now)
+    return login
+
+
+def authorized(client_host: str | None, headers) -> bool:
+    forwarded = headers.get("x-forwarded-for")
+    if client_host in LOOPBACK and not forwarded and not headers.get("tailscale-user-login"):
+        return True
+    if client_host in LOOPBACK and forwarded:
+        ip = forwarded.split(",")[0].strip()
+    elif client_host in LOOPBACK:
+        # Proxied by tailscale serve without X-Forwarded-For: trust its identity header.
+        return headers.get("tailscale-user-login") == owner_login()
+    else:
+        ip = client_host or ""
+    login = whois_login(ip)
+    return login is not None and login == owner_login()
+
+
+def origin_ok(headers) -> bool:
+    origin = headers.get("origin")
+    if not origin or origin == "null":
+        return True
+    return urlsplit(origin).netloc == headers.get("host")
+
+
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    client = request.client.host if request.client else None
+    if not await asyncio.to_thread(authorized, client, request.headers):
+        return JSONResponse({"detail": "forbidden"}, status_code=403)
+    if request.method not in ("GET", "HEAD") and not origin_ok(request.headers):
+        return JSONResponse({"detail": "bad origin"}, status_code=403)
+    response = await call_next(request)
+    if not request.url.path.startswith("/vendor/fonts/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
+# ---------------------------------------------------------------- tmux helpers
+
+def run(*args: str, timeout: float = 10) -> subprocess.CompletedProcess:
+    return subprocess.run(list(args), capture_output=True, text=True, timeout=timeout)
+
+
+def tmux(*args: str) -> str:
+    out = run(TMUX, *args)
+    if out.returncode:
+        raise HTTPException(400, out.stderr.strip() or "tmux failed")
+    return out.stdout
+
+
+def session_exists(name: str) -> bool:
+    return run(TMUX, "has-session", "-t", f"={name}").returncode == 0
+
+
+def list_sessions() -> list[dict]:
+    fmt = "\t".join(
+        "#{%s}" % k
+        for k in (
+            "session_name", "session_windows", "session_attached", "session_activity",
+            "session_created", "pane_current_path", "pane_current_command",
+        )
+    )
+    out = run(TMUX, "list-sessions", "-F", fmt)
+    if out.returncode:  # "no server running" -> no sessions
+        return []
+    sessions = []
+    for line in out.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 7:
+            continue
+        name, windows, attached, activity, created, path, cmd = parts
+        sessions.append({
+            "name": name,
+            "windows": int(windows or 0),
+            "attached": int(attached or 0),
+            "activity": int(activity or 0),
+            "created": int(created or 0),
+            "path": path,
+            "command": cmd,
+        })
+    sessions.sort(key=lambda s: s["activity"], reverse=True)
+    return sessions
+
+
+def tilde(path: str) -> str:
+    home = str(HOME)
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+_accounts: tuple[float, list[dict]] | None = None
+
+
+def cswap_accounts() -> list[dict]:
+    global _accounts
+    if _accounts and time.monotonic() - _accounts[0] < 60:
+        return _accounts[1]
+    accounts = []
+    try:
+        out = run(CSWAP, "list", "--json", timeout=20)
+        data = json.loads(out.stdout)
+        for a in data.get("accounts", []):
+            usage = a.get("usage") or {}
+            accounts.append({
+                "number": a["number"],
+                "label": a.get("alias") or a.get("email", "").split("@")[0],
+                "plan": (a.get("plan") or {}).get("label"),
+                "active": bool(a.get("active")),
+                "fiveHour": (usage.get("fiveHour") or {}).get("pct"),
+                "sevenDay": (usage.get("sevenDay") or {}).get("pct"),
+            })
+    except (subprocess.SubprocessError, ValueError, KeyError):
+        pass
+    _accounts = (time.monotonic(), accounts)
+    return accounts
+
+
+# ---------------------------------------------------------------- API
+
+# Claude's state per tmux session, fed by notify_hook.py: running | done | waiting.
+_status: dict[str, dict] = {}
+
+
+@app.get("/api/sessions")
+def api_sessions():
+    sessions = list_sessions()
+    for s in sessions:
+        s["path"] = tilde(s["path"])
+        st = _status.get(s["name"])
+        if st and st["state"] == "running" and time.time() - max(st["ts"], s["activity"]) > 90:
+            st = {**st, "state": "idle"}  # no output for 90s: interrupted with Esc (no Stop hook fires)
+        s["status"] = st
+    live = {s["name"] for s in sessions}
+    for gone in [k for k in _status if k not in live]:
+        del _status[gone]
+    return {"sessions": sessions}
+
+
+@app.get("/api/accounts")
+def api_accounts():
+    return {"accounts": cswap_accounts()}
+
+
+@app.get("/api/dirs")
+def api_dirs():
+    seen: list[str] = []
+    for s in list_sessions():
+        p = tilde(s["path"])
+        if p not in seen:
+            seen.append(p)
+    try:
+        subdirs = sorted(
+            (d for d in HOME.iterdir() if d.is_dir() and not d.name.startswith(".")),
+            key=lambda d: d.stat().st_mtime, reverse=True,
+        )
+    except OSError:
+        subdirs = []
+    for d in subdirs:
+        p = tilde(str(d))
+        if p not in seen:
+            seen.append(p)
+    if "~" not in seen:
+        seen.insert(0, "~")
+    return {"dirs": seen[:14]}
+
+
+class NewSession(BaseModel):
+    name: str
+    dir: str = "~"
+    account: str = "auto"  # "auto" | "<slot number>" | "shell"
+
+
+@app.post("/api/sessions")
+def api_create(body: NewSession):
+    if not NAME_RE.match(body.name):
+        raise HTTPException(400, "Use letters, numbers, - or _ (max 40).")
+    if session_exists(body.name):
+        raise HTTPException(409, f"A session named {body.name} already exists.")
+    folder = Path(body.dir.strip() or "~").expanduser()
+    if not folder.is_absolute():
+        folder = HOME / folder
+    if not folder.is_dir():
+        raise HTTPException(400, f"Folder not found: {body.dir}")
+
+    shell = os.environ.get("SHELL", "/bin/bash")
+    if body.account == "shell":
+        command = f"exec {shlex.quote(shell)} -l"
+    else:
+        cswap = shlex.quote(CSWAP) + " run"
+        if body.account != "auto":
+            if body.account not in {str(a["number"]) for a in cswap_accounts()}:
+                raise HTTPException(400, f"Unknown cswap account: {body.account}")
+            cswap += f" {body.account}"
+        # When claude exits, drop to a login shell instead of closing the session.
+        command = f"{cswap}; exec {shlex.quote(shell)} -l"
+    tmux("new-session", "-d", "-s", body.name, "-c", str(folder), "-x", "120", "-y", "40", command)
+    return {"name": body.name}
+
+
+@app.delete("/api/sessions/{name}")
+def api_kill(name: str):
+    if not NAME_RE.match(name) or not session_exists(name):
+        raise HTTPException(404, "No such session.")
+    tmux("kill-session", "-t", f"={name}")
+    return {"ok": True}
+
+
+async def save_upload(file: UploadFile) -> Path:
+    INBOX.mkdir(parents=True, exist_ok=True)
+    ext = Path(file.filename or "").suffix.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+        ext = mimetypes.guess_extension(file.content_type or "") or ".bin"
+    dest = INBOX / f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}{ext}"
+    size = 0
+    with open(dest, "wb") as fh:
+        while chunk := await file.read(1 << 20):
+            size += len(chunk)
+            if size > MAX_UPLOAD:
+                fh.close()
+                dest.unlink(missing_ok=True)
+                raise HTTPException(413, "File is larger than 25 MB.")
+            fh.write(chunk)
+    return dest
+
+
+@app.post("/api/upload")
+async def api_upload(file: UploadFile):
+    dest = await save_upload(file)
+    return {"path": str(dest)}
+
+
+@app.post("/share")
+async def share_target(request: Request):
+    """Android share sheet -> PWA share_target. Saves files, hands paths to the UI."""
+    form = await request.form()
+    paths = []
+    for value in form.getlist("files"):
+        if isinstance(value, UploadFile) or hasattr(value, "read"):
+            paths.append(str(await save_upload(value)))
+    text = " ".join(str(form.get(k) or "") for k in ("title", "text", "url")).strip()
+    fragment = "shared=" + quote(json.dumps({"paths": paths, "text": text}))
+    return RedirectResponse(f"/#{fragment}", status_code=303)
+
+
+# ---------------------------------------------------------------- shared folder
+# Browse ~/shared straight from the app, so new files show up without Samba's client caching.
+
+def shared_path(rel: str) -> Path:
+    p = (SHARED / rel.strip("/")).resolve()
+    if p != SHARED and SHARED not in p.parents:
+        raise HTTPException(404, "Not found.")
+    return p
+
+
+@app.get("/api/files")
+def api_files(path: str = ""):
+    folder = shared_path(path)
+    if not folder.is_dir():
+        raise HTTPException(404, "Folder not found.")
+    entries = []
+    for e in folder.iterdir():
+        if e.name.startswith("."):
+            continue
+        try:
+            st = e.stat()
+        except OSError:  # broken symlink
+            continue
+        entries.append({"name": e.name, "dir": e.is_dir(), "size": st.st_size, "mtime": int(st.st_mtime)})
+    entries.sort(key=lambda x: x["mtime"], reverse=True)
+    rel = "" if folder == SHARED else str(folder.relative_to(SHARED))
+    return {"path": rel, "root": tilde(str(SHARED)), "entries": entries}
+
+
+def free_name(folder: Path, name: str) -> Path:
+    dest = folder / name
+    stem, ext = Path(name).stem, Path(name).suffix
+    n = 2
+    while dest.exists():
+        dest = folder / f"{stem} ({n}){ext}"
+        n += 1
+    return dest
+
+
+@app.post("/api/files/upload")
+async def api_files_upload(file: UploadFile, path: str = ""):
+    folder = shared_path(path)
+    if not folder.is_dir():
+        raise HTTPException(404, "Folder not found.")
+    name = Path((file.filename or "").replace("\\", "/")).name.lstrip(".").strip()
+    if not name:
+        name = time.strftime("upload-%Y%m%d-%H%M%S") + (mimetypes.guess_extension(file.content_type or "") or "")
+    dest = free_name(folder, name[:200])
+    part = dest.with_name(f".{dest.name}.part")
+    try:
+        with open(part, "wb") as fh:
+            while chunk := await file.read(1 << 20):
+                fh.write(chunk)
+        part.rename(dest)
+    finally:
+        part.unlink(missing_ok=True)
+    return {"name": dest.name}
+
+
+@app.get("/files/{rel:path}")
+def get_file(rel: str, inline: int = 0):
+    p = shared_path(rel)
+    if not p.is_file():
+        raise HTTPException(404, "File not found.")
+    media = "application/vnd.android.package-archive" if p.suffix.lower() == ".apk" else None
+    return FileResponse(p, media_type=media, filename=p.name,
+                        content_disposition_type="inline" if inline else "attachment")
+
+
+# ---------------------------------------------------------------- notifications
+# Claude Code hooks (notify_hook.py) POST here; the Android app listens on /api/events (SSE).
+
+_events: list[dict] = []          # recent events, for Last-Event-ID catch-up
+_event_seq = 0
+_listeners: set[asyncio.Queue] = set()
+
+
+class Notify(BaseModel):
+    session: str
+    kind: str = "stop"            # "stop" | "permission"
+    message: str = ""
+
+
+@app.post("/api/notify")
+async def api_notify(body: Notify, request: Request):
+    global _event_seq
+    if (request.client.host if request.client else None) not in LOOPBACK or request.headers.get("x-forwarded-for") \
+            or request.headers.get("tailscale-user-login"):
+        raise HTTPException(403, "local only")
+    name = body.session[:80]
+    state = {"stop": "done", "permission": "waiting"}.get(body.kind, body.kind[:20])
+    prev = _status.get(name) or {}
+    _status[name] = {"state": state, "ts": int(time.time()),
+                     "message": body.message[:300] if body.message or state != "running" else prev.get("message", "")}
+    if body.kind == "running":
+        return {"ok": True}
+    _event_seq += 1
+    ev = {"id": _event_seq, "session": body.session[:80], "kind": body.kind[:20],
+          "message": body.message[:300], "ts": int(time.time())}
+    _events.append(ev)
+    del _events[:-50]
+    for q in list(_listeners):
+        q.put_nowait(ev)
+    return {"ok": True, "listeners": len(_listeners)}
+
+
+@app.get("/api/events")
+async def api_events(request: Request):
+    try:
+        last = int(request.headers.get("last-event-id") or request.query_params.get("last") or 0)
+    except ValueError:
+        last = 0
+    q: asyncio.Queue = asyncio.Queue()
+    backlog = [e for e in _events if e["id"] > last] if last else []
+    if last > _event_seq:  # server restarted: ids went back to 0
+        backlog = list(_events)
+
+    async def stream():
+        _listeners.add(q)
+        try:
+            yield f"retry: 3000\n: hello {_event_seq}\n\n"
+            for ev in backlog:
+                yield f"id: {ev['id']}\ndata: {json.dumps(ev)}\n\n"
+            while not await request.is_disconnected():
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=20)
+                    yield f"id: {ev['id']}\ndata: {json.dumps(ev)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+        finally:
+            _listeners.discard(q)
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ---------------------------------------------------------------- terminal
+
+def set_winsize(fd: int, rows: int, cols: int) -> None:
+    rows = max(5, min(int(rows), 300))
+    cols = max(20, min(int(cols), 500))
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+def scroll(name: str, lines: int) -> None:
+    target = f"={name}:"
+    in_mode = run(TMUX, "display-message", "-p", "-t", target, "#{pane_in_mode}").stdout.strip() == "1"
+    if lines > 0:
+        if not in_mode:
+            run(TMUX, "copy-mode", "-e", "-t", target)
+        run(TMUX, "send-keys", "-t", target, "-X", "-N", str(min(lines, 200)), "scroll-up")
+    elif lines < 0 and in_mode:
+        run(TMUX, "send-keys", "-t", target, "-X", "-N", str(min(-lines, 200)), "scroll-down")
+    elif lines == 0 and in_mode:
+        run(TMUX, "send-keys", "-t", target, "-X", "cancel")
+
+
+def write_all(fd: int, data: bytes) -> None:
+    while data:
+        n = os.write(fd, data)
+        data = data[n:]
+
+
+@app.websocket("/ws/{name}")
+async def ws_terminal(ws: WebSocket, name: str):
+    client = ws.client.host if ws.client else None
+    if not await asyncio.to_thread(authorized, client, ws.headers) or not origin_ok(ws.headers):
+        await ws.close(code=4403)  # before accept -> handshake refused, nothing leaks
+        return
+    await ws.accept()
+    if not NAME_RE.match(name) or not session_exists(name):
+        await ws.close(code=4404)  # after accept, so the browser sees the code
+        return
+
+    master, slave = os.openpty()
+    set_winsize(master, ws.query_params.get("rows", 40), ws.query_params.get("cols", 80))
+    env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+    env["TERM"] = "xterm-256color"
+    env.setdefault("LANG", "en_US.UTF-8")
+    # setsid -c gives the tmux client the pty as its controlling terminal.
+    proc = subprocess.Popen(
+        ["setsid", "-c", TMUX, "-u", "attach-session", "-t", f"={name}"],
+        stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+    )
+    os.close(slave)
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[bytes] = asyncio.Queue()
+
+    def on_readable() -> None:
+        try:
+            data = os.read(master, 65536)
+        except OSError:
+            data = b""
+        if not data:
+            loop.remove_reader(master)
+        queue.put_nowait(data)
+
+    loop.add_reader(master, on_readable)
+
+    async def pump_out() -> None:
+        while (data := await queue.get()):
+            await ws.send_bytes(data)
+        await ws.close(code=4000)  # tmux client exited (session ended or detached)
+
+    out_task = asyncio.create_task(pump_out())
+    try:
+        while True:
+            msg = json.loads(await ws.receive_text())
+            kind = msg.get("t")
+            if kind == "i":
+                write_all(master, str(msg.get("d", "")).encode())
+            elif kind == "r":
+                set_winsize(master, msg.get("rows", 40), msg.get("cols", 80))
+            elif kind == "s":
+                await asyncio.to_thread(scroll, name, int(msg.get("n", 0)))
+    except (WebSocketDisconnect, RuntimeError, ValueError, OSError):
+        pass
+    finally:
+        loop.remove_reader(master)
+        out_task.cancel()
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGHUP)  # detaches this client; the session lives on
+        try:
+            await asyncio.wait_for(asyncio.to_thread(proc.wait), 3)
+        except asyncio.TimeoutError:
+            proc.kill()
+        os.close(master)
+
+
+app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host=HOST, port=PORT, proxy_headers=False, log_level="info")

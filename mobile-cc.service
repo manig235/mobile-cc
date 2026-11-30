@@ -1,0 +1,16 @@
+[Unit]
+Description=mobile-cc: tmux + Claude Code sessions from your phone (via tailscale serve)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/mobile-cc
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LANG=en_US.UTF-8
+ExecStart=%h/mobile-cc/.venv/bin/python server.py
+Restart=on-failure
+RestartSec=2
+# tmux servers started by this service must survive restarts/stops of the service
+KillMode=process
+
+[Install]
+WantedBy=default.target

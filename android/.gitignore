@@ -1,0 +1,4 @@
+build/
+*.keystore
+mobile-cc.apk
+server.url
