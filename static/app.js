@@ -806,7 +806,9 @@ async function loadReader(force) {
     if (name !== state.current || data.same) return;
     readerHash = data.hash;
     const stick = force || readerAtBottom();
-    reader.innerHTML = ansiToHtml(data.text);
+    // Claude's fullscreen UI uses the alternate screen: tmux keeps no scrollback for it
+    const note = data.alt ? `<div class="reader-note">Fullscreen app: only the current screen is available here. <button data-view="chat">Older messages → Chat</button></div>` : "";
+    reader.innerHTML = note + ansiToHtml(data.text);
     if (stick) reader.scrollTop = reader.scrollHeight;
     $("#reader-bottom").hidden = readerAtBottom();
   } catch { /* the terminal's own status pill reports connection problems */ }
@@ -836,6 +838,7 @@ function setView(view) {
   else fitSoon();
 }
 
+reader.addEventListener("click", (e) => { const b = e.target.closest("[data-view]"); if (b) setView(b.dataset.view); });
 $("#btn-view").addEventListener("click", () => {
   buzz();
   menu({

@@ -287,10 +287,11 @@ def api_text(name: str, since: str = "", lines: int = 1500):
     if out.returncode:
         raise HTTPException(400, out.stderr.strip() or "capture failed")
     text = out.stdout.rstrip()
+    alt = run(TMUX, "display-message", "-p", "-t", f"={name}:", "#{alternate_on}").stdout.strip() == "1"
     digest = hashlib.blake2b(text.encode(), digest_size=8).hexdigest()
     if since == digest:
-        return {"hash": digest, "same": True}
-    return {"hash": digest, "text": text}
+        return {"hash": digest, "same": True, "alt": alt}
+    return {"hash": digest, "text": text, "alt": alt}
 
 
 # ---------------------------------------------------------------- chat view
@@ -299,7 +300,7 @@ def api_text(name: str, since: str = "", lines: int = 1500):
 
 TRANSCRIPTS_FILE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "mobile-cc" / "transcripts.json"
 PROJECTS = HOME / ".claude" / "projects"
-CHAT_KEEP = 300
+CHAT_KEEP = 1000
 
 
 def _load_transcripts() -> dict[str, str]:
@@ -675,9 +676,21 @@ def set_winsize(fd: int, rows: int, cols: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
+WHEEL_UP, WHEEL_DOWN = "1b 5b 3c 36 34 3b 31 3b 31 4d", "1b 5b 3c 36 35 3b 31 3b 31 4d"  # SGR mouse wheel
+
+
 def scroll(name: str, lines: int) -> None:
     target = f"={name}:"
-    in_mode = run(TMUX, "display-message", "-p", "-t", target, "#{pane_in_mode}").stdout.strip() == "1"
+    flags = run(TMUX, "display-message", "-p", "-t", target,
+                "#{pane_in_mode} #{alternate_on} #{mouse_sgr_flag}").stdout.split()
+    in_mode = flags[:1] == ["1"]
+    if not in_mode and flags[1:] == ["1", "1"]:
+        # Fullscreen app with mouse reporting (Claude Code's fullscreen UI): there is no tmux
+        # scrollback, so scroll the app itself with wheel events (~1 line per tick).
+        ticks = 300 if lines == 0 else min(abs(lines), 200)
+        wheel = WHEEL_UP if lines > 0 else WHEEL_DOWN
+        run(TMUX, "send-keys", "-t", target, "-H", *(" ".join([wheel] * ticks)).split())
+        return
     if lines > 0:
         if not in_mode:
             run(TMUX, "copy-mode", "-e", "-t", target)
